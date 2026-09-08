@@ -27,7 +27,7 @@
 动作全部由 6D 身体位姿解析式表达（无需原来的 beat 相位），一列 8 个关键帧在
 0.4s/拍 下连续播放，核心是「重拍下蹲、轻拍弹起」的弹跳律动（groove）：
   - 弹跳律动     —— 躯干 z 重拍下蹲 4.5cm、轻拍弹回站高（律动主干）
-  - 重心左右移   —— 躯干 roll ±17° 左右摇摆（每侧占 2 拍）
+  - 重心左右移   —— 躯干 roll ±13.75°（峰峰 27.5°）左右摇摆（每侧占 2 拍）
   - 前倾/后仰    —— 躯干 pitch +8.6°/-6.9° 前后点头（每方向占 2 拍）
 
 基于 ``make_microduck_velocity_env_cfg()`` 构建，所以 DR / 观测噪声 / 延迟 / NaN 加固 /
@@ -60,68 +60,35 @@ from mjlab_microduck.tasks.symmetry import PpoWithSymmetryCfg, SYMMETRY_CFG
 
 ENABLE_SYMMETRY = False
 
-# ─────────────────────────────────────────────────────────────────────────────
-# 动作序列（编舞）。每个元素 = (持续时间秒, 6D 身体位姿 delta)。
-# 6D = [x, y, z, roll, pitch, yaw]，全部是相对名义站姿的增量：
-#   x, y   —— 相对出生点的平移（原地舞，恒为 0）
-#   z      —— 相对 DANCE_NOMINAL_HEIGHT 的高度增量（下蹲 = 负值）
-#   roll   —— 躯干侧倾（重心左右移用）
-#   pitch  —— 躯干前倾/后仰
-#   yaw    —— 躯干朝向（原地舞，恒为 0）
-# ─────────────────────────────────────────────────────────────────────────────
+
 DANCE_SEQUENCE = (
-    # (时长 s, (dx, dy, dz,      roll, pitch, yaw))  —— 0.4s/拍：重拍下蹲、轻拍弹起，
-    # 左右摇摆 / 前后点头各占 2 拍，8 拍循环 = 3.2s 的连续律动
-    (0.4, (0.0, 0.0, -0.045,  0.30,  0.00, 0.0)),   # 蹲 + 右倾 17°
-    (0.4, (0.0, 0.0,  0.000,  0.30,  0.00, 0.0)),   # 弹回站高 + 右倾
-    (0.4, (0.0, 0.0, -0.045, -0.30,  0.00, 0.0)),   # 蹲 + 左倾 17°
-    (0.4, (0.0, 0.0,  0.000, -0.30,  0.00, 0.0)),   # 弹回站高 + 左倾
-    (0.4, (0.0, 0.0, -0.045,  0.00,  0.15, 0.0)),   # 蹲 + 前倾 8.6°
-    (0.4, (0.0, 0.0,  0.000,  0.00,  0.15, 0.0)),   # 弹回站高 + 前倾
-    (0.4, (0.0, 0.0, -0.045,  0.00, -0.12, 0.0)),   # 蹲 + 后仰 6.9°
-    (0.4, (0.0, 0.0,  0.000,  0.00, -0.12, 0.0)),   # 弹回站高 + 后仰
+    # (时长 s, (dx, dy, dz,      roll, pitch, yaw))
+    (0.4, (0.0, 0.0,  -0.045,  0.00,  0.00, 0.0)),   
+    (0.4, (0.0, 0.0,  0.00,  0.00,  0.00, 0.0)),   
+    (0.4, (0.0, 0.0,  -0.045, 0.00,  0.00, 0.0)),   
+    (0.4, (0.0, 0.0,  0.00, 0.00,  0.00, 0.0)),   
+    (0.4, (0.0, 0.0,  -0.045,  0.00,  0.00, 0.0)),   
+    (0.4, (0.0, 0.0,  0.00,  0.00,  0.0, 0.0)),   
+    (0.4, (0.0, 0.0,  0.00,  0.00,  0.00, 0.0)),   
+    (0.4, (0.0, 0.0,  -0.045,  0.00, 0.00, 0.0)), 
 )
 
 # 相邻关键帧之间的匀速插值时间（秒）。0.15s 让每拍先稳住重拍、再快速过渡到下一拍，
 # 打出清晰的律动点；参考位姿全程在动 → 策略学「跟踪」而非「蹲点」。
 DANCE_SEQ_INTERP_S = 0.15
 
-# 头部编舞（4D 增量，顺序 [neck_pitch, head_pitch, head_yaw, head_roll]，相对 HOME）。
-# 与 DANCE_SEQUENCE 同 8 拍 × 0.4s = 3.2s：部署时 random_phase_offset=False 两者都从
-# 关键帧 0 起播、同相位同步；训练时各自独立随机相位 → batch 覆盖所有相位组合，更鲁棒。
-# 方向约定（相对 HOME，需在 sim 里核对正负号）：neck/head_pitch 正 = 更前倾点头；
-# head_yaw 正 = 右转；head_roll 正 = 右倾。
 HEAD_SEQUENCE = (
     # (时长 s, (neck_pitch, head_pitch, head_yaw, head_roll))
-    (0.4, ( 0.25,  0.25,  0.40,  0.15)),  # 点头 + 右转 + 右倾（随身体右倾）
-    (0.4, (-0.15, -0.15,  0.40,  0.15)),  # 抬头 + 右转 + 右倾
-    (0.4, ( 0.25,  0.25, -0.40, -0.15)),  # 点头 + 左转 + 左倾（随身体左倾）
-    (0.4, (-0.15, -0.15, -0.40, -0.15)),  # 抬头 + 左转 + 左倾
-    (0.4, ( 0.25,  0.25,  0.00,  0.00)),  # 点头（身体前倾）
-    (0.4, (-0.15, -0.15,  0.00,  0.00)),  # 抬头
-    (0.4, ( 0.25,  0.25,  0.00,  0.00)),  # 点头（身体后仰）
-    (0.4, (-0.15, -0.15,  0.00,  0.00)),  # 抬头
+    (0.4, ( 0.00,  0.00,  1.20,  0.40)),
+    (0.4, ( 0.00,  0.00, -1.20,  -0.40)),
+    (0.4, ( 0.00,  0.00,  1.20,  0.40)),
+    (0.4, ( 0.00,  0.00, -1.20,  -0.40)),
+    (0.4, ( 0.00,  0.00,  1.20,  0.40)),
+    (0.4, ( 0.00,  0.00, -1.20,  -0.40)),
+    (0.4, ( 0.00,  0.00,  1.20,  0.40)),
+    (0.4, ( 0.00,  0.00, -1.20,  -0.40)),
 )
 
-# 脚部编舞（6D 增量，顺序 [左x, 左y, 左z, 右x, 右y, 右z]，身体系，相对 HOME 脚位）。
-# z 正 = 抬脚（脚远离地面）；x/y 先保持 0（原地踏步，不做前后点步）。与 body/head 同
-# 8 拍 × 0.4s = 3.2s 同步。抬脚安排在「弹回站高」相位（身体近名义、耦合最小），且
-# 与侧倾同侧对应：右倾抬左脚、左倾抬右脚（承重脚在倾侧，对侧脚空出）。
-# nominal 是 HOME 下左右脚在身体系的实测位置（见 foot_pose_tracking_6d 的 nominal）。
-DANCE_FOOT_NOMINAL = (-0.0413, 0.0066, -0.11713, 0.0413, -0.00657, -0.11713)
-FOOT_SEQUENCE = (
-    # (时长 s, (Lx, Ly, Lz, Rx, Ry, Rz))
-    (0.4, (0.0, 0.0, 0.00, 0.0, 0.0, 0.00)),  # 双脚贴地（蹲 + 右倾）
-    (0.4, (0.0, 0.0, 0.04, 0.0, 0.0, 0.00)),  # 抬左脚 4cm（弹回 + 右倾）
-    (0.4, (0.0, 0.0, 0.00, 0.0, 0.0, 0.00)),  # 双脚贴地（蹲 + 左倾）
-    (0.4, (0.0, 0.0, 0.00, 0.0, 0.0, 0.04)),  # 抬右脚 4cm（弹回 + 左倾）
-    (0.4, (0.0, 0.0, 0.00, 0.0, 0.0, 0.00)),  # 双脚贴地（蹲 + 前倾）
-    (0.4, (0.0, 0.0, 0.04, 0.0, 0.0, 0.00)),  # 抬左脚 4cm（弹回 + 前倾）
-    (0.4, (0.0, 0.0, 0.00, 0.0, 0.0, 0.00)),  # 双脚贴地（蹲 + 后仰）
-    (0.4, (0.0, 0.0, 0.00, 0.0, 0.0, 0.04)),  # 抬右脚 4cm（弹回 + 后仰）
-)
-
-# 本任务不驱动的槽位的保活采样范围（死权重守卫：命令槽从第 0 步就非零，输入神经元不僵死）。
 TWIST_TINY_LIN = 0.02   # m/s
 TWIST_TINY_ANG = 0.05   # rad/s
 
@@ -132,10 +99,10 @@ DANCE_STD_POSE = {
     r".*hip_roll.*": 0.15,
     r".*hip_pitch.*": 0.4,
     r".*knee.*": 0.4,
-    r".*ankle.*": 0.25,
+    r".*ankle.*": 0.4,
 }
 
-# STAND_Z —— 实测站立躯干 z（与 standup/ball_kick 同一常量）。
+# STAND_Z —— 实测站立躯干 z。
 DANCE_NOMINAL_HEIGHT = 0.115
 
 
@@ -175,8 +142,16 @@ def make_microduck_dance_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
 
     # === 奖励 ===
     # 步态项关闭 —— 三个动作双脚都贴地。
-    for name in ("air_time", "foot_clearance", "foot_swing_height"):
-        cfg.rewards.pop(name, None)
+    # for name in ("air_time", "foot_clearance", "foot_swing_height"):
+    #     cfg.rewards.pop(name, None)
+    cfg.rewards["air_time"].weight = 3.0
+    cfg.rewards["air_time"].params["command_threshold"] = 0.01
+    cfg.rewards["air_time"].params["threshold_min"] = 0.125
+    cfg.rewards["air_time"].params["threshold_max"] = 0.300
+    cfg.rewards["foot_clearance"].params["command_threshold"] = 0.01
+    cfg.rewards["foot_clearance"].params["target_height"] = 0.02  # Increased from 0.01 to penalize dragging
+    cfg.rewards["foot_swing_height"].params["command_threshold"] = 0.01
+    cfg.rewards["foot_swing_height"].params["target_height"] = 0.02  # Increased from 0.01 to force foot lifting
 
     # 原地待命：twist 命令≈0，速度追踪即「站住别动」目标，给个适中权重。
     cfg.rewards["track_linear_velocity"].weight = 0.5
@@ -191,39 +166,26 @@ def make_microduck_dance_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
     cfg.rewards["angular_momentum"].weight = -0.005
 
     # pose 正则放松：让序列参考位姿拥有运动的支配权。
-    cfg.rewards["pose"].weight = 0.25
+    cfg.rewards["pose"].weight = 0.1
     cfg.rewards["pose"].params["std_standing"] = DANCE_STD_POSE
     cfg.rewards["pose"].params["std_walking"] = DANCE_STD_POSE
     cfg.rewards["pose"].params["std_running"] = DANCE_STD_POSE
 
     # 头部走序列：把 head_pose_tracking 从「近中立存活」提到次主目标（身体 2.5 仍是
-    # 主导）。std=0.3 让头部真正够到点头/转头目标（基础 0.5 太松，头会随重力下垂）。
+    # 主导）。std=0.7 与 ±1.2 rad 的摇头幅度匹配：满幅误差下 exp(-(1.2/0.7)²)≈0.05
+    # 仍有梯度（0.3 会让 exp(-(1.2/0.3)²)≈1e-7 直接死掉 → 头不动）。
     cfg.rewards["head_pose_tracking"].weight = 1.5
-    cfg.rewards["head_pose_tracking"].params["std"] = 0.3
+    cfg.rewards["head_pose_tracking"].params["std"] = 0.7
 
     # 主目标：追踪动作序列。基础工厂已注册 body_pose_tracking（body_pose_tracking_6d，
     # 权重 0 禁用），这里把权重提上来、并把 nominal_height 换成实测站高、收紧 z/角度
     # 容差，让策略真正去够到每个关键帧位姿。
     cfg.rewards["body_pose_tracking"].weight = 2.5
     cfg.rewards["body_pose_tracking"].params["nominal_height"] = DANCE_NOMINAL_HEIGHT
-    cfg.rewards["body_pose_tracking"].params["z_std"] = 0.010
+    cfg.rewards["body_pose_tracking"].params["z_std"] = 0.04
     cfg.rewards["body_pose_tracking"].params["angle_std"] = math.radians(6)
     # xy_std 保持基础的 0.05（dx=dy=0，原地舞，容差宽松）。
 
-    # 脚部编舞：时间驱动追踪 6D 身体系脚位增量（body 2.5 主导、head 1.5、脚 1.5 次主）。
-    # keyframes=FOOT_SEQUENCE 让奖励按 episode 时钟播放编舞（不占命令槽/obs）；nominal 用
-    # HOME 下左右脚实测位置；std=2cm 是抬脚 4cm 的一半 —— 抬半脚仍有一半奖励、抬满满分。
-    cfg.rewards["foot_pose_tracking"] = RewardTermCfg(
-        func=microduck_mdp.foot_pose_tracking_6d,
-        weight=1.5,
-        params={
-            "nominal": DANCE_FOOT_NOMINAL,
-            "std": 0.02,
-            "keyframes": FOOT_SEQUENCE,
-            "interp_s": DANCE_SEQ_INTERP_S,
-            "loop": True,
-        },
-    )
 
     # === Curriculum ===
     # 删除针对步行语义的课程：
