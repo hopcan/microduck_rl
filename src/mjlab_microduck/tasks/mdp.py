@@ -8110,6 +8110,14 @@ class SequencePoseCommandCfg(CommandTermCfg):
     ``random_phase_offset`` starts each env at a uniform random phase so a single
     batch covers the whole sequence at every step (training diversity); set False
     to always start at keyframe 0 (deployment semantics).
+
+    Generalization options (all off / identity by default):
+      - ``speed_range``: per-episode tempo multiplier (e.g. ``(0.65, 1.35)``).
+      - ``amp_range``: per-episode amplitude multiplier (e.g. ``(0.25, 1.15)``).
+      - ``standing_prob``: fraction of episodes holding zero pose (clean entry/exit).
+      - ``random_pose_prob``: fraction of episodes tracking smoothly-ramped random
+        poses sampled inside ``random_pose_ranges`` every ``random_pose_period_s``
+        seconds, so choreography edits in code transfer without retraining.
     """
     # The base CommandTerm resampling timer is ignored: this command advances its
     # own phase clock every step (see SequencePoseCommand.compute). The default
@@ -8119,6 +8127,12 @@ class SequencePoseCommandCfg(CommandTermCfg):
     interp_s: float = 0.1
     loop: bool = True
     random_phase_offset: bool = True
+    speed_range: tuple[float, float] = (1.0, 1.0)
+    amp_range: tuple[float, float] = (1.0, 1.0)
+    standing_prob: float = 0.0
+    random_pose_prob: float = 0.0
+    random_pose_ranges: tuple[tuple[float, float], ...] = ()
+    random_pose_period_s: tuple[float, float] = (0.35, 0.9)
 
     def build(self, env: ManagerBasedRlEnv) -> "SequencePoseCommand":
         return SequencePoseCommand(self, env)
@@ -8147,7 +8161,24 @@ class SequencePoseCommand(CommandTerm):
         for p in poses:
             if len(p) != dim:
                 raise ValueError("all keyframe poses must share the same dimension")
+        if cfg.standing_prob + cfg.random_pose_prob > 1.0 + 1e-6:
+            raise ValueError("standing_prob + random_pose_prob must be <= 1.0")
+        if cfg.random_pose_prob > 0.0:
+            if len(cfg.random_pose_ranges) != dim:
+                raise ValueError(
+                    f"random_pose_ranges must have {dim} (lo, hi) pairs, got {len(cfg.random_pose_ranges)}"
+                )
+            self._rand_lo = torch.tensor(
+                [r[0] for r in cfg.random_pose_ranges], dtype=torch.float32, device=self.device
+            )
+            self._rand_hi = torch.tensor(
+                [r[1] for r in cfg.random_pose_ranges], dtype=torch.float32, device=self.device
+            )
+        else:
+            self._rand_lo = torch.zeros(dim, dtype=torch.float32, device=self.device)
+            self._rand_hi = torch.zeros(dim, dtype=torch.float32, device=self.device)
 
+        self._dim = dim
         self._durs = torch.tensor(durs, dtype=torch.float32, device=self.device)
         self._poses = torch.tensor(poses, dtype=torch.float32, device=self.device)  # (K, D)
         # Start time of each keyframe within the loop.
@@ -8157,6 +8188,14 @@ class SequencePoseCommand(CommandTerm):
         self._total_dur = float(self._durs.sum())
         self._command = torch.zeros(self.num_envs, dim, device=self.device)
         self._phase_t = torch.zeros(self.num_envs, device=self.device)
+        self._speed_scale = torch.ones(self.num_envs, device=self.device)
+        self._amp_scale = torch.ones(self.num_envs, device=self.device)
+        self._is_standing = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+        self._is_random_pose = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+        self._rand_from = torch.zeros(self.num_envs, dim, device=self.device)
+        self._rand_to = torch.zeros(self.num_envs, dim, device=self.device)
+        self._rand_elapsed = torch.zeros(self.num_envs, device=self.device)
+        self._rand_dur = torch.ones(self.num_envs, device=self.device)
 
     @property
     def command(self) -> torch.Tensor:
@@ -8165,9 +8204,17 @@ class SequencePoseCommand(CommandTerm):
     def _update_metrics(self) -> None:
         pass
 
+    def _sample_random_targets(self, n: int) -> torch.Tensor:
+        u = torch.rand(n, self._dim, device=self.device)
+        return self._rand_lo + u * (self._rand_hi - self._rand_lo)
+
+    def _sample_random_durs(self, n: int) -> torch.Tensor:
+        lo, hi = self.cfg.random_pose_period_s
+        return lo + torch.rand(n, device=self.device) * (hi - lo)
+
     def _resample_command(self, env_ids: torch.Tensor) -> None:
-        # Episode reset: restart the sequence, optionally at a random phase so
-        # the batch covers the whole motion from step 0.
+        # Episode reset: restart the sequence, optionally at a random phase /
+        # tempo / amplitude / mode so the policy generalizes across routines.
         n = len(env_ids)
         if n == 0:
             return
@@ -8175,17 +8222,86 @@ class SequencePoseCommand(CommandTerm):
             self._phase_t[env_ids] = torch.rand(n, device=self.device) * self._total_dur
         else:
             self._phase_t[env_ids] = 0.0
-        self._command[env_ids] = self._sample(self._phase_t[env_ids])
+
+        s_lo, s_hi = self.cfg.speed_range
+        self._speed_scale[env_ids] = s_lo + torch.rand(n, device=self.device) * (s_hi - s_lo)
+        a_lo, a_hi = self.cfg.amp_range
+        self._amp_scale[env_ids] = a_lo + torch.rand(n, device=self.device) * (a_hi - a_lo)
+
+        mode_u = torch.rand(n, device=self.device)
+        is_stand = mode_u < self.cfg.standing_prob
+        is_rand = (mode_u >= self.cfg.standing_prob) & (
+            mode_u < self.cfg.standing_prob + self.cfg.random_pose_prob
+        )
+        self._is_standing[env_ids] = is_stand
+        self._is_random_pose[env_ids] = is_rand
+
+        if self.cfg.random_pose_prob > 0.0 and is_rand.any():
+            rand_ids = env_ids[is_rand]
+            nr = len(rand_ids)
+            self._rand_from[rand_ids] = 0.0
+            self._rand_to[rand_ids] = self._sample_random_targets(nr)
+            self._rand_elapsed[rand_ids] = 0.0
+            self._rand_dur[rand_ids] = self._sample_random_durs(nr)
+
+        self._update_command_for(env_ids)
+
+    def _update_command_for(self, env_ids: torch.Tensor | None = None) -> None:
+        if env_ids is None:
+            cmd = self._sample(self._phase_t) * self._amp_scale.unsqueeze(-1)
+            if self.cfg.random_pose_prob > 0.0 and self._is_random_pose.any():
+                r_mask = self._is_random_pose
+                dur = self._rand_dur[r_mask].clamp(min=1e-6)
+                u = (self._rand_elapsed[r_mask] / dur).clamp(0.0, 1.0)
+                blend = (self.cfg.interp_s / dur).clamp(0.0, 0.5)
+                alpha = torch.where(
+                    blend <= 1e-6,
+                    torch.zeros_like(u),
+                    ((u - (1.0 - blend)) / blend.clamp(min=1e-6)).clamp(0.0, 1.0),
+                ).unsqueeze(-1)
+                cmd[r_mask] = (1.0 - alpha) * self._rand_from[r_mask] + alpha * self._rand_to[r_mask]
+            if self.cfg.standing_prob > 0.0 and self._is_standing.any():
+                cmd[self._is_standing] = 0.0
+            self._command = cmd
+        else:
+            cmd = self._sample(self._phase_t[env_ids]) * self._amp_scale[env_ids].unsqueeze(-1)
+            if self.cfg.random_pose_prob > 0.0:
+                r_local = self._is_random_pose[env_ids]
+                if r_local.any():
+                    r_ids = env_ids[r_local]
+                    dur = self._rand_dur[r_ids].clamp(min=1e-6)
+                    u = (self._rand_elapsed[r_ids] / dur).clamp(0.0, 1.0)
+                    blend = (self.cfg.interp_s / dur).clamp(0.0, 0.5)
+                    alpha = torch.where(
+                        blend <= 1e-6,
+                        torch.zeros_like(u),
+                        ((u - (1.0 - blend)) / blend.clamp(min=1e-6)).clamp(0.0, 1.0),
+                    ).unsqueeze(-1)
+                    cmd[r_local] = (1.0 - alpha) * self._rand_from[r_ids] + alpha * self._rand_to[r_ids]
+            if self.cfg.standing_prob > 0.0:
+                s_local = self._is_standing[env_ids]
+                if s_local.any():
+                    cmd[s_local] = 0.0
+            self._command[env_ids] = cmd
 
     def _update_command(self) -> None:
-        self._command = self._sample(self._phase_t)
+        self._update_command_for(None)
 
     def compute(self, dt: float) -> None:
         # Override the base timer: the sequence plays continuously, not on a
         # resampling timer. Phase advances every control step; episode reset is
         # handled by _resample_command above.
         self._update_metrics()
-        self._phase_t += dt
+        self._phase_t += dt * self._speed_scale
+        if self.cfg.random_pose_prob > 0.0 and self._is_random_pose.any():
+            self._rand_elapsed[self._is_random_pose] += dt
+            done = self._is_random_pose & (self._rand_elapsed >= self._rand_dur)
+            if done.any():
+                done_ids = done.nonzero(as_tuple=False).squeeze(-1)
+                self._rand_from[done_ids] = self._rand_to[done_ids]
+                self._rand_to[done_ids] = self._sample_random_targets(len(done_ids))
+                self._rand_elapsed[done_ids] = 0.0
+                self._rand_dur[done_ids] = self._sample_random_durs(len(done_ids))
         self._update_command()
 
     def _sample(self, t: torch.Tensor) -> torch.Tensor:
@@ -8194,7 +8310,7 @@ class SequencePoseCommand(CommandTerm):
         if self.cfg.loop:
             t = torch.remainder(t, self._total_dur)
         else:
-            t = t.clamp(max=self._total_dur - 1e-6)
+            t = t.clamp(min=0.0, max=self._total_dur - 1e-6)
 
         idx = torch.searchsorted(self._starts, t, right=True) - 1  # (N,)
         idx = idx.clamp(0, K - 1)
@@ -8202,10 +8318,15 @@ class SequencePoseCommand(CommandTerm):
         dur = self._durs[idx].clamp(min=1e-6)                        # (N,)
         u = (t - start) / dur                                        # [0, 1)
         p_cur = self._poses[idx]                                     # (N, D)
-        p_next = self._poses[(idx + 1) % K]                          # (N, D)
+        next_idx = (idx + 1) % K if self.cfg.loop else (idx + 1).clamp(max=K - 1)
+        p_next = self._poses[next_idx]                               # (N, D)
 
         # Blend into the next keyframe over the last `interp_s` seconds.
         blend = (self.cfg.interp_s / dur).clamp(0.0, 0.5)            # (N,)
-        alpha = ((u - (1.0 - blend)) / blend.clamp(min=1e-6)).clamp(0.0, 1.0)
+        alpha = torch.where(
+            blend <= 1e-6,
+            torch.zeros_like(u),
+            ((u - (1.0 - blend)) / blend.clamp(min=1e-6)).clamp(0.0, 1.0),
+        )
         a = alpha.unsqueeze(-1)
         return (1.0 - a) * p_cur + a * p_next

@@ -610,6 +610,15 @@ class PolicyInference:
             self.command = np.zeros(3, dtype=np.float32)
         # ground_pick: command is set directly by update_ground_pick_phase
 
+    def set_dance_pose(self, body_6d, head_4d):
+        """Drive head_pose(4) and body_pose(6) from a 50 Hz ChoreographyPlayer."""
+        if not self.new_cmd_obs:
+            raise ValueError("--dance requires a 61-D or 65-D (13-D command block) policy")
+        self.vel_cmd[:] = 0.0
+        self.head_offset[:] = np.asarray(head_4d, dtype=np.float32)
+        self.body_cmd[:] = np.asarray(body_6d, dtype=np.float32)
+        self._update_command()
+
     def _update_policy_session(self):
         """Switch between walking and standing sessions based on vel_cmd magnitude."""
         if not (self.walking_session and self.standing_session):
@@ -1353,6 +1362,15 @@ def main():
     parser.add_argument("--mouth-wave", type=float, default=0.0,
                         help="Oscillate the mouth target between --mouth and fully open at this frequency [Hz] "
                              "(talking-like; 0 = off).")
+    parser.add_argument("--dance", action="store_true",
+                        help="Drive body_pose(6) and head_pose(4) at 50 Hz from a choreography routine "
+                             "(mjlab_microduck.dance_choreography) with 1.0s stand-still + 0.8s fade-in.")
+    parser.add_argument("--dance-routine", type=str, default="groove_v1",
+                        help="Built-in routine name for --dance (e.g. groove_v1, bounce_v1, sway_v1).")
+    parser.add_argument("--dance-bpm", type=float, default=None,
+                        help="Optional BPM override for --dance (tests tempo transfer without retraining).")
+    parser.add_argument("--dance-amp", type=float, default=1.0,
+                        help="Amplitude scale for --dance (0.0-1.0, useful for gentle first rehearsal).")
     parser.add_argument("--no-bam", action="store_true",
                         help="Use the XML MuJoCo position actuators instead of the BAM M6 "
                              "voltage/friction model the policies are trained against.")
@@ -1502,6 +1520,23 @@ def main():
         roulade_duration=args.roulade_duration,
     )
     policy.set_vel_cmd(args.lin_vel_x, args.lin_vel_y, args.ang_vel_z)
+
+    dance_player = None
+    if args.dance:
+        from mjlab_microduck.dance_choreography import ChoreographyPlayer, get_routine
+
+        routine = get_routine(args.dance_routine)
+        dance_player = ChoreographyPlayer(
+            routine,
+            bpm_override=args.dance_bpm,
+            amp_scale=args.dance_amp,
+            start_delay_s=1.0,
+            fade_in_s=0.8,
+        )
+        print(
+            f"Dance mode: routine={routine.name} bpm={dance_player.bpm:.1f} "
+            f"amp={dance_player.amp_scale:.2f} (1.0s stand-still + 0.8s fade-in)"
+        )
 
     # Set realistic wheel bearing friction for roller inference (must be done
     # programmatically — non-zero frictionloss in the XML breaks training)
@@ -1845,6 +1880,9 @@ def main():
 
                 policy.update_ground_pick_phase(actual_dt)
                 policy.update_behavior(actual_dt)
+                if dance_player is not None:
+                    _dance_body, _dance_head = dance_player.sample(control_step_count * 0.02)
+                    policy.set_dance_pose(_dance_body, _dance_head)
                 if args.mouth_wave > 0:  # talking-like mouth motion between --mouth and fully open
                     _mid = 0.5 * (args.mouth + MOUTH_OPEN); _amp = 0.5 * (MOUTH_OPEN - args.mouth)
                     policy.set_mouth(_mid - _amp * np.cos(2 * np.pi * args.mouth_wave * control_step_count * 0.02))

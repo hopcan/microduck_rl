@@ -1,56 +1,45 @@
-"""Microduck DANCE 任务 —— 在平地上跟踪一段「动作序列」（编舞）。
+"""Microduck DANCE task — double-feet-planted choreography tracking & balance.
 
-这个环境让策略跟踪一段**预定义的身体位姿序列**（而不是随机采样的位姿，也不
-是原来那个按节拍程序生成的动作）。核心机制是 mdp.py 里新增的
-``SequencePoseCommand``：它把一列关键帧（keyframe）按时间轴连续播放，每个控制
-步把「当前参考位姿」写进 6D 的 ``body_pose`` 命令槽，再由 ``body_pose_tracking_6d``
-这个奖励去追踪它。
+Architecture:
+  - Keeps the unified 65-D actor observation -> 15-D action (`mouth-v1`) contract so
+    the exported ONNX is hot-swappable with the rest of the microduck policy family.
+  - A torch-free 50 Hz choreography player (`mjlab_microduck.dance_choreography`)
+    defines BPM, beats, keyframes, and interpolation in code and drives the
+    `body_pose(6)` (`[dx, dy, dz, roll, pitch, yaw]`) and `head_pose(4)`
+    (`[neck_pitch, head_pitch, head_yaw, head_roll]`) command slots.
+  - During training, `SequencePoseCommand` mixes:
+      * 60% built-in choreography (`groove_v1`) with per-episode tempo (`0.65x..1.35x`)
+        and amplitude (`0.25x..1.15x`) randomization,
+      * 30% smoothly-ramped random targets inside `DANCE_BODY_LIMITS` /
+        `DANCE_HEAD_LIMITS`, so editing rhythm, moves, or timing in code transfers
+        to hardware WITHOUT retraining,
+      * 10% zero-command standing so transitions into/out of a dance stay crisp.
+  - In `play=True`, all randomization is turned off so beat 0 plays in sync.
 
-关键点（也是「动作如何传入」的答案）：
-  - 13D 命令块布局不变：``[twist(3), head_pose(4), body_pose(6)]``，61D 观测契约
-    和运行时热插拔策略照旧成立。
-  - ``body_pose`` 槽（6D）就是「动作序列」的载体：``[x, y, z, roll, pitch, yaw]``，
-    全是相对名义站姿的增量。
-  - 序列本身在文件顶部的 ``DANCE_SEQUENCE`` 常量里定义，是一列
-    ``(持续时间秒, 6D 位姿)`` 的关键帧，作为 ``SequencePoseCommandCfg.keyframes`` 传入。
-  - 相邻关键帧之间用 ``interp_s`` 秒做**匀速线性插值**，参考位姿一直在动 —— 这正是
-    让策略去「跟踪」动作、而不是在关键帧上「蹲点」的关键（见 AGENTS.md 的
-    no-keyframe-trajectory 教训：固定路点会让策略卡在路点不动，只有移动的参考目标
-    才能训练出跟踪能力）。
-
-训练 vs 部署：
-  - 训练时 ``random_phase_offset=True``：每个 env 从一个随机相位开始，让单个 batch
-    每一步都覆盖整段序列（策略必须会跟踪序列里的**任意**一段）。
-  - 部署时把它设成 ``False`` 从关键帧 0 开始播放，或由运行时按同样的插值规则逐帧
-    写 6D 参考位姿进 ``body_pose`` 槽。
-
-动作全部由 6D 身体位姿解析式表达（无需原来的 beat 相位），一列 8 个关键帧在
-0.4s/拍 下连续播放，核心是「重拍下蹲、轻拍弹起」的弹跳律动（groove）：
-  - 弹跳律动     —— 躯干 z 重拍下蹲 4.5cm、轻拍弹回站高（律动主干）
-  - 重心左右移   —— 躯干 roll ±13.75°（峰峰 27.5°）左右摇摆（每侧占 2 拍）
-  - 前倾/后仰    —— 躯干 pitch +8.6°/-6.9° 前后点头（每方向占 2 拍）
-
-基于 ``make_microduck_velocity_env_cfg()`` 构建，所以 DR / 观测噪声 / 延迟 / NaN 加固 /
-BAM 摩擦等全部白拿；下面只重调或删除步行相关项：
-  - twist(3) 保留速度语义但范围极小（本任务是原地舞，槽位保持存活）
-  - head_pose(4) 同样换成序列命令（SequencePoseCommand），头部跟着同一 0.4s 拍子
-    点头/转头/侧倾，head_pose_tracking 权重提到 1.5（身体序列仍为主导）
-  - 删掉步态项（air_time / foot_clearance / foot_swing_height）：双脚全程贴地，
-    由 no_stepping 强制
-  - 运动阻隔正则调低（舞蹈是动态任务）：body_ang_vel -0.05→-0.01、
-    angular_momentum -0.02→-0.005
-  - pose 正则放松（1.0→0.25、std 放宽）：下蹲/侧倾必须让腿离开 HOME，不能被紧
-    站姿拉回来
-  - 主目标 body_pose_tracking 权重 0→2.5（追踪序列），nominal_height 用实测站高
-    STAND_Z=0.115，z_std=1cm、angle_std=6° 收紧到真正去够到目标位姿
+Hardware target:
+  - Flat soles (`walk` robot model) + all-plastic gears (`MICRODUCK_PLASTIC_GEARS=1`
+    in the training/play shell environment; `--plastic-gears` in `infer_policy.py`).
+  - Both feet stay planted (`air_time` / `foot_clearance` / `foot_swing_height`
+    removed, `no_stepping_penalty` active with negative weight, stronger `foot_slip`).
+  - Balance uses `upright_body_cmd_relative` so strong upright stability does not
+    fight commanded roll/pitch sway.
 """
+
+from __future__ import annotations
 
 import math
 
 from mjlab.envs import ManagerBasedRlEnvCfg
 from mjlab.managers import RewardTermCfg
+from mjlab.managers.scene_entity_config import SceneEntityCfg
 from mjlab.rl import RslRlModelCfg, RslRlOnPolicyRunnerCfg
 
+from mjlab_microduck.dance_choreography import (
+    DANCE_BODY_LIMITS,
+    DANCE_HEAD_LIMITS,
+    GROOVE_V1,
+    get_routine,
+)
 from mjlab_microduck.tasks import mdp as microduck_mdp
 from mjlab_microduck.tasks.microduck_velocity_env_cfg import (
     NUM_STEPS_PER_ENV,
@@ -60,152 +49,166 @@ from mjlab_microduck.tasks.symmetry import PpoWithSymmetryCfg, SYMMETRY_CFG
 
 ENABLE_SYMMETRY = False
 
+# Default routine used for training and play (imported from the shared torch-free module).
+DEFAULT_DANCE_ROUTINE = GROOVE_V1.name
+DANCE_SEQUENCE = GROOVE_V1.body_keyframes_s()
+HEAD_SEQUENCE = GROOVE_V1.head_keyframes_s()
+DANCE_SEQ_INTERP_S = GROOVE_V1.interp_s
 
-DANCE_SEQUENCE = (
-    # (时长 s, (dx, dy, dz,      roll, pitch, yaw))
-    (0.4, (0.0, 0.0,  -0.045,  0.00,  0.00, 0.0)),   
-    (0.4, (0.0, 0.0,  0.00,  0.00,  0.00, 0.0)),   
-    (0.4, (0.0, 0.0,  -0.045, 0.00,  0.00, 0.0)),   
-    (0.4, (0.0, 0.0,  0.00, 0.00,  0.00, 0.0)),   
-    (0.4, (0.0, 0.0,  -0.045,  0.00,  0.00, 0.0)),   
-    (0.4, (0.0, 0.0,  0.00,  0.00,  0.0, 0.0)),   
-    (0.4, (0.0, 0.0,  0.00,  0.00,  0.00, 0.0)),   
-    (0.4, (0.0, 0.0,  -0.045,  0.00, 0.00, 0.0)), 
-)
+# Tiny twist ranges keep the twist(3) slot alive without encouraging locomotion.
+TWIST_TINY_LIN = 0.01   # m/s
+TWIST_TINY_ANG = 0.02   # rad/s
 
-# 相邻关键帧之间的匀速插值时间（秒）。0.15s 让每拍先稳住重拍、再快速过渡到下一拍，
-# 打出清晰的律动点；参考位姿全程在动 → 策略学「跟踪」而非「蹲点」。
-DANCE_SEQ_INTERP_S = 0.15
+# Generalization sampling during training (disabled automatically when play=True).
+DANCE_SPEED_RANGE = (0.65, 1.35)
+DANCE_AMP_RANGE = (0.25, 1.15)
+DANCE_STANDING_PROB = 0.10
+DANCE_RANDOM_POSE_PROB = 0.30
+DANCE_RANDOM_PERIOD_S = (0.35, 0.90)
 
-HEAD_SEQUENCE = (
-    # (时长 s, (neck_pitch, head_pitch, head_yaw, head_roll))
-    (0.4, ( 0.00,  0.00,  1.20,  0.40)),
-    (0.4, ( 0.00,  0.00, -1.20,  -0.40)),
-    (0.4, ( 0.00,  0.00,  1.20,  0.40)),
-    (0.4, ( 0.00,  0.00, -1.20,  -0.40)),
-    (0.4, ( 0.00,  0.00,  1.20,  0.40)),
-    (0.4, ( 0.00,  0.00, -1.20,  -0.40)),
-    (0.4, ( 0.00,  0.00,  1.20,  0.40)),
-    (0.4, ( 0.00,  0.00, -1.20,  -0.40)),
-)
+# Gentle pushes keep balance robust on real hardware without overpowering mid-sway poses.
+DANCE_PUSH_INTERVAL_S = (4.0, 7.0)
+DANCE_PUSH_VEL_RANGE = (-0.15, 0.15)
 
-TWIST_TINY_LIN = 0.02   # m/s
-TWIST_TINY_ANG = 0.05   # rad/s
-
-# 放宽的 pose 正则 std（站立档 = 基础步行的 std，再打开 hip_roll，好让重心侧倾的
-# 髋关节参考不被紧站姿顶回来）。
+# Relaxed leg pose regularization so squats and roll/pitch sway are not pulled back to HOME.
 DANCE_STD_POSE = {
-    r".*hip_yaw.*": 0.3,
-    r".*hip_roll.*": 0.15,
-    r".*hip_pitch.*": 0.4,
-    r".*knee.*": 0.4,
-    r".*ankle.*": 0.4,
+    r".*hip_yaw.*": 0.35,
+    r".*hip_roll.*": 0.25,
+    r".*hip_pitch.*": 0.50,
+    r".*knee.*": 0.50,
+    r".*ankle.*": 0.50,
 }
 
-# STAND_Z —— 实测站立躯干 z。
+# Empirically measured standing trunk height on the 2026-12 walk model (STAND_Z).
 DANCE_NOMINAL_HEIGHT = 0.115
 
 
-def make_microduck_dance_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
-    """创建 Microduck 动作序列跟踪（编舞）环境配置。"""
+def make_microduck_dance_env_cfg(
+    play: bool = False,
+    routine_name: str = DEFAULT_DANCE_ROUTINE,
+) -> ManagerBasedRlEnvCfg:
+    """Create Microduck choreography-tracking & balance environment configuration."""
 
+    routine = get_routine(routine_name)
     cfg = make_microduck_velocity_env_cfg(play=play)
 
-    # === 命令 ===
-    # twist：保留速度语义，范围极小（死权重守卫）。基础工厂已经 deepcopy 命令并包成
-    # VelocityCommandCommandOnlyCfg，这些范围只对本 cfg 生效。
+    # === Commands ===
+    # Keep twist(3) near zero so the robot dances in place while keeping the slot live.
     twist = cfg.commands["twist"]
     twist.ranges.lin_vel_x = (-TWIST_TINY_LIN, TWIST_TINY_LIN)
     twist.ranges.lin_vel_y = (-TWIST_TINY_LIN, TWIST_TINY_LIN)
     twist.ranges.ang_vel_z = (-TWIST_TINY_ANG, TWIST_TINY_ANG)
 
-    # head_pose：头部也走预定义序列（4D 增量，顺序 [neck_pitch, head_pitch, head_yaw,
-    # head_roll]），与身体同一 0.4s 拍同步点头/转头/侧倾。SequencePoseCommand 从首个
-    # 关键帧推断维度=4，直接喂进 head_pose_tracking。
+    # Head and body pose sequences come from the shared DanceRoutine.
+    # Training adds tempo/amplitude/random-pose generalization; play replays beat 0 deterministically.
     cfg.commands["head_pose"] = microduck_mdp.SequencePoseCommandCfg(
-        keyframes=HEAD_SEQUENCE,
-        interp_s=DANCE_SEQ_INTERP_S,
-        loop=True,
-        random_phase_offset=True,
+        keyframes=routine.head_keyframes_s(),
+        interp_s=routine.interp_s,
+        loop=routine.loop,
+        random_phase_offset=not play,
+        speed_range=(1.0, 1.0) if play else DANCE_SPEED_RANGE,
+        amp_range=(1.0, 1.0) if play else DANCE_AMP_RANGE,
+        standing_prob=0.0 if play else DANCE_STANDING_PROB,
+        random_pose_prob=0.0 if play else DANCE_RANDOM_POSE_PROB,
+        random_pose_ranges=DANCE_HEAD_LIMITS,
+        random_pose_period_s=DANCE_RANDOM_PERIOD_S,
     )
 
-    # body_pose：动作序列命令 —— 把 6D 槽从「随机采样」换成「按时间轴播放预定义序列」。
     cfg.commands["body_pose"] = microduck_mdp.SequencePoseCommandCfg(
-        keyframes=DANCE_SEQUENCE,
-        interp_s=DANCE_SEQ_INTERP_S,
-        loop=True,               # 序列播完回到开头循环
-        random_phase_offset=True,  # 训练多样性：每个 env 随机相位起播，batch 覆盖整段序列
+        keyframes=routine.body_keyframes_s(),
+        interp_s=routine.interp_s,
+        loop=routine.loop,
+        random_phase_offset=not play,
+        speed_range=(1.0, 1.0) if play else DANCE_SPEED_RANGE,
+        amp_range=(1.0, 1.0) if play else DANCE_AMP_RANGE,
+        standing_prob=0.0 if play else DANCE_STANDING_PROB,
+        random_pose_prob=0.0 if play else DANCE_RANDOM_POSE_PROB,
+        random_pose_ranges=DANCE_BODY_LIMITS,
+        random_pose_period_s=DANCE_RANDOM_PERIOD_S,
     )
 
-    # 脚不占命令槽 / obs：脚部编舞由 foot_pose_tracking_6d 直接按 episode 时钟播放
-    # FOOT_SEQUENCE（时间驱动，策略只通过奖励感知），观测保持 61D 契约不变。
+    # === Rewards ===
+    # Remove walking gait terms — both feet stay planted throughout the dance.
+    for name in ("air_time", "foot_clearance", "foot_swing_height"):
+        cfg.rewards.pop(name, None)
 
-    # === 奖励 ===
-    # 步态项关闭 —— 三个动作双脚都贴地。
-    # for name in ("air_time", "foot_clearance", "foot_swing_height"):
-    #     cfg.rewards.pop(name, None)
-    cfg.rewards["air_time"].weight = 3.0
-    cfg.rewards["air_time"].params["command_threshold"] = 0.01
-    cfg.rewards["air_time"].params["threshold_min"] = 0.125
-    cfg.rewards["air_time"].params["threshold_max"] = 0.300
-    cfg.rewards["foot_clearance"].params["command_threshold"] = 0.01
-    cfg.rewards["foot_clearance"].params["target_height"] = 0.02  # Increased from 0.01 to penalize dragging
-    cfg.rewards["foot_swing_height"].params["command_threshold"] = 0.01
-    cfg.rewards["foot_swing_height"].params["target_height"] = 0.02  # Increased from 0.01 to force foot lifting
+    # Enforce double-feet-planted stance: no_stepping_penalty returns >= 0 airborne foot
+    # count, so it MUST carry a negative weight. command_threshold=1.0 >> TWIST_TINY keeps
+    # it active on every step.
+    cfg.rewards["no_stepping"] = RewardTermCfg(
+        func=microduck_mdp.no_stepping_penalty,
+        weight=-2.0,
+        params={
+            "sensor_name": "feet_ground_contact",
+            "command_name": "twist",
+            "command_threshold": 1.0,
+        },
+    )
 
-    # 原地待命：twist 命令≈0，速度追踪即「站住别动」目标，给个适中权重。
+    # Stronger foot_slip prevents soles from skating sideways during roll/pitch sway.
+    cfg.rewards["foot_slip"].weight = -0.5
+    cfg.rewards["foot_slip"].params["command_threshold"] = 0.0
+
+    # Stay in place (zero-twist velocity tracking).
     cfg.rewards["track_linear_velocity"].weight = 0.5
     cfg.rewards["track_angular_velocity"].weight = 0.5
 
-    # upright 仍有意义（别摔倒），但比步行弱：重心侧倾动作本身就要 roll ±8°，
-    # 不能被罚没了（body_pose_tracking 会为命中 roll 付 2.5）。
-    cfg.rewards["upright"].weight = 1.0
+    # Strong balance relative to the COMMANDED body_pose roll/pitch so commanded sway
+    # is rewarded rather than penalized by flat-ground upright.
+    cfg.rewards["upright"] = RewardTermCfg(
+        func=microduck_mdp.upright_body_cmd_relative,
+        weight=2.0,
+        params={
+            "std": math.sqrt(0.05),
+            "command_name": "body_pose",
+            "asset_cfg": SceneEntityCfg("robot", body_names=("trunk_base",)),
+        },
+    )
 
-    # 运动阻隔正则放低（动态任务）：弹跳/侧倾本来就要求躯干有角运动。
+    # Low motion-blocking penalties so rhythmic squats and sways stay snappy.
     cfg.rewards["body_ang_vel"].weight = -0.01
     cfg.rewards["angular_momentum"].weight = -0.005
 
-    # pose 正则放松：让序列参考位姿拥有运动的支配权。
-    cfg.rewards["pose"].weight = 0.1
+    # Relaxed leg pose regularization: choreography tracking drives the legs.
+    cfg.rewards["pose"].weight = 0.15
     cfg.rewards["pose"].params["std_standing"] = DANCE_STD_POSE
     cfg.rewards["pose"].params["std_walking"] = DANCE_STD_POSE
     cfg.rewards["pose"].params["std_running"] = DANCE_STD_POSE
 
-    # 头部走序列：把 head_pose_tracking 从「近中立存活」提到次主目标（身体 2.5 仍是
-    # 主导）。std=0.7 与 ±1.2 rad 的摇头幅度匹配：满幅误差下 exp(-(1.2/0.7)²)≈0.05
-    # 仍有梯度（0.3 会让 exp(-(1.2/0.3)²)≈1e-7 直接死掉 → 头不动）。
+    # Secondary task objective: head groove tracking (wide enough std for ±1.0 rad yaw).
     cfg.rewards["head_pose_tracking"].weight = 1.5
-    cfg.rewards["head_pose_tracking"].params["std"] = 0.7
+    cfg.rewards["head_pose_tracking"].params["std"] = 0.6
 
-    # 主目标：追踪动作序列。基础工厂已注册 body_pose_tracking（body_pose_tracking_6d，
-    # 权重 0 禁用），这里把权重提上来、并把 nominal_height 换成实测站高、收紧 z/角度
-    # 容差，让策略真正去够到每个关键帧位姿。
-    cfg.rewards["body_pose_tracking"].weight = 2.5
+    # Primary task objective: 6-D body pose choreography tracking.
+    cfg.rewards["body_pose_tracking"].weight = 3.0
     cfg.rewards["body_pose_tracking"].params["nominal_height"] = DANCE_NOMINAL_HEIGHT
-    cfg.rewards["body_pose_tracking"].params["z_std"] = 0.04
-    cfg.rewards["body_pose_tracking"].params["angle_std"] = math.radians(6)
-    # xy_std 保持基础的 0.05（dx=dy=0，原地舞，容差宽松）。
+    cfg.rewards["body_pose_tracking"].params["xy_std"] = 0.04
+    cfg.rewards["body_pose_tracking"].params["z_std"] = 0.025
+    cfg.rewards["body_pose_tracking"].params["angle_std"] = math.radians(8.0)
 
+    # === Events ===
+    if "push_robot" in cfg.events:
+        cfg.events["push_robot"].interval_range_s = (
+            (1.5, 2.5) if play else DANCE_PUSH_INTERVAL_S
+        )
+        cfg.events["push_robot"].params["velocity_range"] = {
+            "x": DANCE_PUSH_VEL_RANGE,
+            "y": DANCE_PUSH_VEL_RANGE,
+        }
 
     # === Curriculum ===
-    # 删除针对步行语义的课程：
-    #   standing_envs   —— 斜坡 twist rel_standing_envs（步行专属）
-    #   head_pose_range —— 扩宽头部命令（舞蹈保持小范围）
-    #   body_pose_range —— 会把 UniformPoseCommand 的 ranges 写到 SequencePoseCommand
-    #                      上（无意义）
+    # Drop walking/uniform-range curricula that do not apply to SequencePoseCommand.
     for name in ("standing_envs", "head_pose_range", "body_pose_range"):
         cfg.curriculum.pop(name, None)
 
-    # 平滑惩罚温和上升、封顶 -0.3（vs 步行 -1.0）：1.5–2.3 Hz 的节奏动作必须负担得起。
+    # Smoothness curriculum: firmer cap (-0.4) protects plastic-gear servos from chatter
+    # while keeping 1.5-2.5 Hz beats responsive.
     cfg.curriculum["action_rate_weight"].params["weight_stages"] = [
         {"step": 0, "weight": -0.05},
-        {"step": 500 * NUM_STEPS_PER_ENV, "weight": -0.1},
-        {"step": 1000 * NUM_STEPS_PER_ENV, "weight": -0.2},
-        {"step": 1500 * NUM_STEPS_PER_ENV, "weight": -0.3},
+        {"step": 500 * NUM_STEPS_PER_ENV, "weight": -0.15},
+        {"step": 1000 * NUM_STEPS_PER_ENV, "weight": -0.25},
+        {"step": 1500 * NUM_STEPS_PER_ENV, "weight": -0.40},
     ]
-    # 保留继承项：com_range、head_com_range、head_pose_bias_weight。
-    # head_pose_bias 度量的是相对近中立 head_pose 命令的误差；其 1s EMA 让头部
-    # 振荡互相抵消，只罚直流下垂 —— 正是本意。
 
     return cfg
 
@@ -242,8 +245,8 @@ MicroduckDanceRlCfg = RslRlOnPolicyRunnerCfg(
         symmetry_cfg=SYMMETRY_CFG if ENABLE_SYMMETRY else None,
     ),
     wandb_project="mjlab_microduck",
-    experiment_name="dance",  # 目录名
-    run_name="dance",         # wandb 里 <datetime>_dance 的后缀
+    experiment_name="dance",
+    run_name="dance",
     save_interval=250,
     num_steps_per_env=24,
     max_iterations=50_000,
