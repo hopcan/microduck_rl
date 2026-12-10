@@ -10,10 +10,16 @@ import pickle
 import queue
 import select
 import sys
-import termios
 import threading
 import time
-import tty
+if os.name == "nt":
+    import msvcrt
+    termios = None
+    tty = None
+else:
+    msvcrt = None
+    import termios
+    import tty
 import numpy as np
 import mujoco
 import mujoco.viewer
@@ -212,17 +218,21 @@ class TerminalInput:
     """
 
     _ARROWS = {"A": "up", "B": "down", "C": "right", "D": "left"}
+    _WIN_ARROWS = {b"H": "up", b"P": "down", b"M": "right", b"K": "left"}
 
     def __init__(self):
         self._queue = queue.Queue()
         self.enabled = sys.stdin.isatty()
-        self._fd = sys.stdin.fileno() if self.enabled else -1
+        self._fd = sys.stdin.fileno() if (self.enabled and termios is not None) else -1
         self._old_attrs = None
         self._stop = threading.Event()
 
     def __enter__(self):
         if not self.enabled:
             print("WARNING: stdin is not a TTY — keyboard control disabled")
+            return self
+        if msvcrt is not None:
+            threading.Thread(target=self._reader_win, daemon=True).start()
             return self
         self._old_attrs = termios.tcgetattr(self._fd)
         tty.setcbreak(self._fd)
@@ -231,8 +241,24 @@ class TerminalInput:
 
     def __exit__(self, *exc):
         self._stop.set()
-        if self._old_attrs is not None:
+        if termios is not None and self._old_attrs is not None:
             termios.tcsetattr(self._fd, termios.TCSADRAIN, self._old_attrs)
+
+    def _reader_win(self):
+        while not self._stop.is_set():
+            if not msvcrt.kbhit():
+                time.sleep(0.02)
+                continue
+            raw = msvcrt.getch()
+            if raw in (b"\x00", b"\xe0"):  # arrow / extended key prefix
+                code = msvcrt.getch()
+                name = self._WIN_ARROWS.get(code)
+                if name:
+                    self._queue.put(name)
+                continue
+            ch = raw.decode(errors="ignore")
+            if ch:
+                self._queue.put(ch.lower() if ch.isalpha() else ch)
 
     def _read1(self, timeout):
         """Read one byte from stdin, or None on timeout. os.read (unbuffered):
@@ -1509,7 +1535,7 @@ def main():
         ground_pick_onnx_path=args.ground_pick,
         ground_pick_period=args.ground_pick_period,
         sit_onnx_path=args.sit,
-        new_cmd_obs=args.new_cmd_obs,
+        new_cmd_obs=args.new_cmd_obs or args.dance,
         slope_onnx_path=args.slope,
         sitstand_onnx_path=args.sitstand,
         kick_left_onnx_path=args.kick_left,

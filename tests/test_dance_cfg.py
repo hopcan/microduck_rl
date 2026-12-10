@@ -35,17 +35,63 @@ from mjlab_microduck.tasks import mdp as microduck_mdp
 from mjlab_microduck.tasks.microduck_dance_env_cfg import (
     make_microduck_dance_env_cfg,
 )
+from mjlab_microduck.tasks.microduck_dance_dj_env_cfg import (
+    make_microduck_dance_dj_env_cfg,
+)
+from mjlab_microduck.tasks.microduck_dance_phase_env_cfg import (
+    make_microduck_dance_phase_env_cfg,
+)
 
 
 def test_dance_tasks_registered_and_distinct():
     tasks = set(list_tasks())
     assert "Mjlab-Dance-MicroDuck" in tasks
     assert "Mjlab-Dance-Backlash-MicroDuck" in tasks
+    assert "Mjlab-DanceDJ-MicroDuck" in tasks
+    assert "Mjlab-DanceDJ-Backlash-MicroDuck" in tasks
+    assert "Mjlab-DancePhase-MicroDuck" in tasks
+    assert "Mjlab-DancePhase-Backlash-MicroDuck" in tasks
 
     base_cfg = load_env_cfg("Mjlab-Dance-MicroDuck")
     bl_cfg = load_env_cfg("Mjlab-Dance-Backlash-MicroDuck")
+    dj_cfg = load_env_cfg("Mjlab-DanceDJ-MicroDuck")
+    dj_bl_cfg = load_env_cfg("Mjlab-DanceDJ-Backlash-MicroDuck")
+    ph_cfg = load_env_cfg("Mjlab-DancePhase-MicroDuck")
+    ph_bl_cfg = load_env_cfg("Mjlab-DancePhase-Backlash-MicroDuck")
     assert base_cfg.scene.entities["robot"].spec_fn is get_walk_spec
     assert bl_cfg.scene.entities["robot"].spec_fn is get_walk_backlash_spec
+    assert dj_cfg.scene.entities["robot"].spec_fn is get_walk_spec
+    assert dj_bl_cfg.scene.entities["robot"].spec_fn is get_walk_backlash_spec
+    assert ph_cfg.scene.entities["robot"].spec_fn is get_walk_spec
+    assert ph_bl_cfg.scene.entities["robot"].spec_fn is get_walk_backlash_spec
+
+
+def test_dance_phase_matches_ground_pick_slot_contract():
+    cfg = make_microduck_dance_phase_env_cfg(play=False)
+    play_cfg = make_microduck_dance_phase_env_cfg(play=True)
+    assert isinstance(cfg.commands["twist"], microduck_mdp.GroundPickPhaseCommandCfg)
+    assert cfg.commands["twist"].period == 4.0
+    assert cfg.commands["twist"].randomize_phase is True
+    assert play_cfg.commands["twist"].randomize_phase is False
+    assert "head_pose" not in cfg.commands and "body_pose" not in cfg.commands
+    assert cfg.observations["actor"].terms["head_command"].func is microduck_mdp.zero_command_padding
+    assert cfg.observations["actor"].terms["body_command"].func is microduck_mdp.zero_command_padding
+    for gone in ("air_time", "foot_clearance", "foot_swing_height", "track_linear_velocity", "track_angular_velocity"):
+        assert gone not in cfg.rewards
+    assert cfg.rewards["no_stepping"].func is microduck_mdp.phase_dance_no_stepping
+    assert cfg.rewards["no_stepping"].weight < 0.0
+    assert cfg.rewards["servo_acc_spike"].weight < 0.0
+    assert cfg.rewards["servo_stall"].weight < 0.0
+
+
+def test_dance_dj_adds_hardware_protection_penalties():
+    cfg = make_microduck_dance_dj_env_cfg(play=False)
+    assert "servo_acc_spike" in cfg.rewards
+    assert cfg.rewards["servo_acc_spike"].func is microduck_mdp.servo_acc_spike_penalty
+    assert cfg.rewards["servo_acc_spike"].weight < 0.0
+    assert "servo_stall" in cfg.rewards
+    assert cfg.rewards["servo_stall"].func is microduck_mdp.servo_stall_penalty
+    assert cfg.rewards["servo_stall"].weight < 0.0
 
 
 def test_dance_rewards_enforce_planted_balance():

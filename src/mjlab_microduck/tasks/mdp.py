@@ -4924,6 +4924,15 @@ class VelocityCommandCommandOnly(UniformVelocityCommand):
         )
         visualizer.add_arrow(cmd_lin_from, cmd_lin_to, color=(0.2, 0.2, 0.6, 0.6), width=0.015)
 
+    def create_gui(self, *args, **kwargs) -> None:
+        # Tiny twist ranges (e.g. dance/standup/roulade: ±0.01 m/s) fall below
+        # mjlab's hardcoded Viser slider minimum and raise AssertionError;
+        # skip the unused velocity sliders in that case.
+        try:
+            super().create_gui(*args, **kwargs)
+        except AssertionError:
+            pass
+
 
 @_dataclass(kw_only=True)
 class VelocityCommandCommandOnlyCfg(UniformVelocityCommandCfg):
@@ -8253,7 +8262,7 @@ class SequencePoseCommand(CommandTerm):
                 r_mask = self._is_random_pose
                 dur = self._rand_dur[r_mask].clamp(min=1e-6)
                 u = (self._rand_elapsed[r_mask] / dur).clamp(0.0, 1.0)
-                blend = (self.cfg.interp_s / dur).clamp(0.0, 0.5)
+                blend = (self.cfg.interp_s / dur).clamp(0.0, 1.0)
                 alpha = torch.where(
                     blend <= 1e-6,
                     torch.zeros_like(u),
@@ -8271,7 +8280,7 @@ class SequencePoseCommand(CommandTerm):
                     r_ids = env_ids[r_local]
                     dur = self._rand_dur[r_ids].clamp(min=1e-6)
                     u = (self._rand_elapsed[r_ids] / dur).clamp(0.0, 1.0)
-                    blend = (self.cfg.interp_s / dur).clamp(0.0, 0.5)
+                    blend = (self.cfg.interp_s / dur).clamp(0.0, 1.0)
                     alpha = torch.where(
                         blend <= 1e-6,
                         torch.zeros_like(u),
@@ -8322,7 +8331,7 @@ class SequencePoseCommand(CommandTerm):
         p_next = self._poses[next_idx]                               # (N, D)
 
         # Blend into the next keyframe over the last `interp_s` seconds.
-        blend = (self.cfg.interp_s / dur).clamp(0.0, 0.5)            # (N,)
+        blend = (self.cfg.interp_s / dur).clamp(0.0, 1.0)            # (N,)
         alpha = torch.where(
             blend <= 1e-6,
             torch.zeros_like(u),
@@ -8330,3 +8339,141 @@ class SequencePoseCommand(CommandTerm):
         )
         a = alpha.unsqueeze(-1)
         return (1.0 - a) * p_cur + a * p_next
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Phase-driven one-button dance (compatible with robotd's `ground_pick` slot).
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _phase_dance_targets(
+    env: ManagerBasedRlEnv,
+    command_name: str = "twist",
+    cycles: float = 3.0,
+    ramp_in: float = 0.10,
+    ramp_out: float = 0.85,
+    end_phase: float = 0.95,
+    dy_amp: float = 0.008,
+    dz_amp: float = -0.024,
+    roll_amp: float = math.radians(9.0),
+    pitch_amp: float = math.radians(4.0),
+    yaw_amp: float = math.radians(6.0),
+    neck_pitch_amp: float = 0.10,
+    head_pitch_amp: float = -0.10,
+    head_yaw_amp: float = 0.70,
+    head_roll_amp: float = 0.25,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute (body_6d, head_4d) Left <-> Right sway targets from the ground_pick
+    phase clock ``command = [cos(2πφ), sin(2πφ), 0]``."""
+    cmd = env.command_manager.get_command(command_name)
+    phi = torch.remainder(torch.atan2(cmd[:, 1], cmd[:, 0]) / (2.0 * math.pi), 1.0)
+
+    # Smooth envelope: 0 -> 1 over [0, ramp_in], 1 over [ramp_in, ramp_out],
+    # 1 -> 0 over [ramp_out, end_phase], 0 over [end_phase, 1.0].
+    up = (phi / max(ramp_in, 1e-6)).clamp(0.0, 1.0)
+    down = ((end_phase - phi) / max(end_phase - ramp_out, 1e-6)).clamp(0.0, 1.0)
+    env_gain = torch.minimum(up, down)
+
+    s = env_gain * torch.sin(2.0 * math.pi * cycles * phi)
+    zeros = torch.zeros_like(phi)
+
+    body = torch.stack(
+        [zeros, dy_amp * s, dz_amp * env_gain, roll_amp * s, pitch_amp * env_gain, yaw_amp * s],
+        dim=-1,
+    )
+    head = torch.stack(
+        [neck_pitch_amp * env_gain, head_pitch_amp * env_gain, head_yaw_amp * s, head_roll_amp * s],
+        dim=-1,
+    )
+    return body, head
+
+
+def phase_dance_body_tracking(
+    env: ManagerBasedRlEnv,
+    command_name: str = "twist",
+    nominal_height: float = 0.115,
+    xy_std: float = 0.04,
+    z_std: float = 0.025,
+    angle_std: float = math.radians(8.0),
+    cycles: float = 3.0,
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """6-axis Gaussian tracking of the phase-driven Left <-> Right body sway."""
+    asset: Entity = env.scene[asset_cfg.name]
+    body_cmd, _ = _phase_dance_targets(env, command_name=command_name, cycles=cycles)
+    dx, dy, dz = body_cmd[:, 0], body_cmd[:, 1], body_cmd[:, 2]
+    droll, dpitch, dyaw = body_cmd[:, 3], body_cmd[:, 4], body_cmd[:, 5]
+
+    pos_w = asset.data.root_link_pos_w
+    origin = env.scene.terrain.env_origins
+    rel = torch.nan_to_num(pos_w - origin, nan=0.0)
+    x_err = rel[:, 0] - dx
+    y_err = rel[:, 1] - dy
+    z_err = rel[:, 2] - (nominal_height + dz)
+
+    quat = asset.data.root_link_quat_w
+    qw, qx, qy, qz = quat[:, 0], quat[:, 1], quat[:, 2], quat[:, 3]
+    roll = torch.atan2(2.0 * (qw * qx + qy * qz), 1.0 - 2.0 * (qx * qx + qy * qy))
+    pitch = torch.asin(torch.clamp(2.0 * (qw * qy - qz * qx), -1.0, 1.0))
+    yaw = torch.atan2(2.0 * (qw * qz + qx * qy), 1.0 - 2.0 * (qy * qy + qz * qz))
+
+    r_x = torch.exp(-(x_err / xy_std) ** 2)
+    r_y = torch.exp(-(y_err / xy_std) ** 2)
+    r_z = torch.exp(-(z_err / z_std) ** 2)
+    r_r = torch.exp(-((roll - droll) / angle_std) ** 2)
+    r_p = torch.exp(-((pitch - dpitch) / angle_std) ** 2)
+    r_w = torch.exp(-(wrap_to_pi(yaw - dyaw) / angle_std) ** 2)
+    return (r_x + r_y + r_z + r_r + r_p + r_w) / 6.0
+
+
+def phase_dance_head_tracking(
+    env: ManagerBasedRlEnv,
+    command_name: str = "twist",
+    std: float = 0.6,
+    cycles: float = 3.0,
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """Per-joint Gaussian tracking of the phase-driven Left <-> Right head sway."""
+    asset: Entity = env.scene[asset_cfg.name]
+    _, head_cmd = _phase_dance_targets(env, command_name=command_name, cycles=cycles)
+    neck_ids = list(_layout.NECK)
+    q = _servo_joint_pos(asset)[:, neck_ids]
+    q0 = _servo_default_joint_pos(asset)[:, neck_ids]
+    err = (q - q0) - head_cmd
+    return torch.exp(-((err / std) ** 2)).mean(dim=-1)
+
+
+def phase_dance_upright(
+    env: ManagerBasedRlEnv,
+    std: float,
+    command_name: str = "twist",
+    cycles: float = 3.0,
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """Uprightness measured relative to the phase-driven target roll/pitch."""
+    asset: Entity = env.scene[asset_cfg.name]
+    quat = (
+        asset.data.body_link_quat_w[:, asset_cfg.body_ids, :].squeeze(1)
+        if asset_cfg.body_ids
+        else asset.data.root_link_quat_w
+    )
+    g_b = quat_apply_inverse(quat, asset.data.gravity_vec_w)
+    body_cmd, _ = _phase_dance_targets(env, command_name=command_name, cycles=cycles)
+    roll, pitch = body_cmd[:, 3], body_cmd[:, 4]
+    target = torch.stack([torch.sin(pitch), -torch.sin(roll) * torch.cos(pitch)], dim=1)
+    err = torch.sum(torch.square(g_b[:, :2] - target), dim=1)
+    return torch.exp(-err / std**2)
+
+
+def phase_dance_no_stepping(
+    env: ManagerBasedRlEnv,
+    sensor_name: str = "feet_ground_contact",
+) -> torch.Tensor:
+    """Unconditionally penalize airborne feet during phase-driven dance (returns >= 0;
+    use with a negative weight). Unlike `no_stepping_penalty`, does not gate on twist
+    norm because `twist` carries the unit-norm [cos, sin, 0] phase clock."""
+    sensor = env.scene.sensors[sensor_name]
+    found = sensor.data.found
+    if found.dim() == 3:
+        found = found.any(dim=-1)
+    return (~found.bool()).float().sum(dim=-1)
+

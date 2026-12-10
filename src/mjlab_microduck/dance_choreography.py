@@ -147,7 +147,7 @@ def sample_sequence_scalar(
 
     dur = max(durs[idx], 1e-6)
     u = (t - start) / dur
-    blend = min(max(interp_s / dur, 0.0), 0.5)
+    blend = min(max(interp_s / dur, 0.0), 1.0)
     if blend <= 1e-6:
         alpha = 0.0
     else:
@@ -287,8 +287,28 @@ SWAY_V1 = DanceRoutine(
     loop=True,
 )
 
+# Clean, continuous Left <-> Right full-body sway (112 BPM, 2-beat symmetric loop):
+# head turns/tilts to each side while the body leans & twists smoothly along with it,
+# with no intermediate wobble beats.
+_R9 = math.radians(9.0)
+_R6 = math.radians(6.0)
+_R4 = math.radians(4.0)
+
+DJ_SLOW_V1 = DanceRoutine(
+    name="dj_slow_v1",
+    bpm=112.0,
+    interp_beats=0.85,
+    keyframes=(
+        # Beat 1: Left (head + body smoothly lean & turn left together)
+        DanceKeyframe(1.0, (0.0,  0.008, -0.024,  _R9, _R4,  _R6), (0.10, -0.10,  0.70,  0.25)),
+        # Beat 2: Right (head + body smoothly lean & turn right together)
+        DanceKeyframe(1.0, (0.0, -0.008, -0.024, -_R9, _R4, -_R6), (0.10, -0.10, -0.70, -0.25)),
+    ),
+    loop=True,
+)
+
 ROUTINES: dict[str, DanceRoutine] = {
-    r.name: r for r in (GROOVE_V1, BOUNCE_V1, SWAY_V1)
+    r.name: r for r in (GROOVE_V1, BOUNCE_V1, SWAY_V1, DJ_SLOW_V1)
 }
 
 
